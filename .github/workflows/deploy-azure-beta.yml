@@ -1,0 +1,227 @@
+name: Deploy Saturday Scout beta
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: saturday-scout-azure-beta-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.400
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/SaturdayScout.Player.Web/package-lock.json
+
+      - name: Start disposable PostgreSQL 17 for integration tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          container="scout-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          docker run --detach --rm \
+            --name "$container" \
+            --env POSTGRES_USER=scout_test_admin \
+            --env POSTGRES_PASSWORD="$password" \
+            --env POSTGRES_DB=postgres \
+            --publish 127.0.0.1:55432:5432 \
+            postgres:17 >/dev/null
+          printf 'SCOUT_TEST_PG_CONTAINER=%s\n' "$container" >> "$GITHUB_ENV"
+          printf 'SCOUT_TEST_PG_PASSWORD=%s\n' "$password" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 60); do
+            if docker exec "$container" pg_isready --username scout_test_admin --dbname postgres >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'Disposable PostgreSQL did not become ready.' >&2
+          exit 1
+
+      - name: Run complete .NET test suite
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SATURDAY_SCOUT_TEST_ADMIN_CONNECTION="Host=127.0.0.1;Port=55432;Database=postgres;Username=scout_test_admin;Password=${SCOUT_TEST_PG_PASSWORD};Pooling=false" \
+            dotnet test SaturdayScout.slnx -m:1 /nodeReuse:false
+
+      - name: Check disposable PostgreSQL cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${SCOUT_TEST_PG_CONTAINER:-}" || -z "${SCOUT_TEST_PG_PASSWORD:-}" ]]; then exit 0; fi
+          remaining="$(docker exec --env PGPASSWORD="$SCOUT_TEST_PG_PASSWORD" "$SCOUT_TEST_PG_CONTAINER" \
+            psql --username scout_test_admin --dbname postgres --tuples-only --no-align \
+            --command "SELECT datname FROM pg_database WHERE datname NOT IN ('postgres','template0','template1') ORDER BY datname")"
+          if [[ -n "$remaining" ]]; then
+            echo 'PostgreSQL test fixtures left disposable databases behind.' >&2
+            printf '%s\n' "$remaining" >&2
+            exit 1
+          fi
+
+      - name: Remove disposable PostgreSQL container
+        if: always()
+        run: |
+          if [[ -n "${SCOUT_TEST_PG_CONTAINER:-}" ]]; then docker rm --force "$SCOUT_TEST_PG_CONTAINER" >/dev/null 2>&1 || true; fi
+
+      - name: Run React tests and production build
+        working-directory: src/SaturdayScout.Player.Web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Publish Player, API, and Admin
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          dotnet publish src/SaturdayScout.Player/SaturdayScout.Player.csproj --configuration Release --output "$RUNNER_TEMP/publish/player"
+          dotnet publish src/SaturdayScout.Api/SaturdayScout.Api.csproj --configuration Release --output "$RUNNER_TEMP/publish/api"
+          dotnet publish src/SaturdayScout.Admin/SaturdayScout.Admin.csproj --configuration Release --output "$RUNNER_TEMP/publish/admin"
+          mkdir -p "$RUNNER_TEMP/packages"
+          (cd "$RUNNER_TEMP/publish/player" && zip -qr "$RUNNER_TEMP/packages/player.zip" .)
+          (cd "$RUNNER_TEMP/publish/api" && zip -qr "$RUNNER_TEMP/packages/api.zip" .)
+          (cd "$RUNNER_TEMP/publish/admin" && zip -qr "$RUNNER_TEMP/packages/admin.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saturday-scout-beta-packages
+          path: ${{ runner.temp }}/packages/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: azure-beta
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      PLAYER_APP_NAME: ${{ vars.SATURDAY_SCOUT_PLAYER_APP_NAME }}
+      API_APP_NAME: ${{ vars.SATURDAY_SCOUT_API_APP_NAME }}
+      ADMIN_APP_NAME: ${{ vars.SATURDAY_SCOUT_ADMIN_APP_NAME }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: saturday-scout-beta-packages
+          path: packages
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate deployment inputs and SCM rule priority
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in AZURE_RESOURCE_GROUP PLAYER_APP_NAME API_APP_NAME ADMIN_APP_NAME; do
+            [[ -n "${!name}" ]] || { echo "Missing GitHub environment variable: $name" >&2; exit 1; }
+          done
+          [[ "$AZURE_RESOURCE_GROUP" == 'rg-gbt-saturdayscout-beta' ]] || {
+            echo 'AZURE_RESOURCE_GROUP must match the approved GBT beta resource group.' >&2
+            exit 1
+          }
+          [[ "$PLAYER_APP_NAME" =~ ^app-gbt-scout-beta-player-[a-z0-9]{13}$ ]] || {
+            echo 'Player App Service name does not match the approved GBT beta naming pattern.' >&2
+            exit 1
+          }
+          [[ "$API_APP_NAME" =~ ^app-gbt-scout-beta-api-[a-z0-9]{13}$ ]] || {
+            echo 'API App Service name does not match the approved GBT beta naming pattern.' >&2
+            exit 1
+          }
+          [[ "$ADMIN_APP_NAME" =~ ^app-gbt-scout-beta-admin-[a-z0-9]{13}$ ]] || {
+            echo 'Admin App Service name does not match the approved GBT beta naming pattern.' >&2
+            exit 1
+          }
+          az version >/dev/null
+          cli_version="$(az version --query '"azure-cli"' --output tsv)"
+          if [[ "$(printf '%s\n' 2.48.1 "$cli_version" | sort -V | head -n1)" != '2.48.1' ]]; then
+            echo 'Azure CLI 2.48.1 or newer is required for Entra-authenticated az webapp deploy.' >&2
+            exit 1
+          fi
+          apps=("$PLAYER_APP_NAME" "$API_APP_NAME" "$ADMIN_APP_NAME")
+          for app in "${apps[@]}"; do
+            rules="$(az webapp config access-restriction show --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" --query scmIpSecurityRestrictions --output json)"
+            if jq -e 'length > 0' <<<"$rules" >/dev/null; then
+              echo "Unexpected baseline SCM rules exist for $app; review the rules before deployment." >&2
+              exit 1
+            fi
+          done
+
+      - name: Determine this runner's current public egress address
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          runner_ip="$(curl --fail --silent --show-error --ipv4 https://api.ipify.org)"
+          python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$runner_ip"
+          echo "RUNNER_EGRESS_IP=$runner_ip" >> "$GITHUB_ENV"
+          echo 'Using the observed runner egress IPv4 as a temporary /32 SCM rule.'
+
+      - name: Temporarily allow this runner to reach SCM
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          rule="gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf '%s\n' "$rule" > "$RUNNER_TEMP/scm-rule-name"
+          touch "$RUNNER_TEMP/scm-rules-may-exist"
+          for app in "$PLAYER_APP_NAME" "$API_APP_NAME" "$ADMIN_APP_NAME"; do
+            az webapp config access-restriction add \
+              --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" \
+              --rule-name "$rule" --action Allow --ip-address "${RUNNER_EGRESS_IP}/32" \
+              --priority 100 --scm-site --output none
+          done
+
+      - name: Deploy application packages with Entra authentication
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          az webapp deploy --resource-group "$AZURE_RESOURCE_GROUP" --name "$PLAYER_APP_NAME" --src-path packages/player.zip --type zip --timeout 1800 --output none
+          az webapp deploy --resource-group "$AZURE_RESOURCE_GROUP" --name "$API_APP_NAME" --src-path packages/api.zip --type zip --timeout 1800 --output none
+          az webapp deploy --resource-group "$AZURE_RESOURCE_GROUP" --name "$ADMIN_APP_NAME" --src-path packages/admin.zip --type zip --timeout 1800 --output none
+
+      - name: Remove temporary SCM rules and verify cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f "$RUNNER_TEMP/scm-rules-may-exist" ]]; then exit 0; fi
+          rule="$(cat "$RUNNER_TEMP/scm-rule-name")"
+          cleanup_failed=0
+          for app in "$PLAYER_APP_NAME" "$API_APP_NAME" "$ADMIN_APP_NAME"; do
+            if ! rules="$(az webapp config access-restriction show --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" --query scmIpSecurityRestrictions --output json)"; then
+              cleanup_failed=1
+              continue
+            fi
+            if jq -e --arg rule "$rule" 'any(.[]?; .name == $rule)' <<<"$rules" >/dev/null; then
+              if ! az webapp config access-restriction remove --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" --rule-name "$rule" --scm-site --output none; then
+                cleanup_failed=1
+                continue
+              fi
+            fi
+            rules="$(az webapp config access-restriction show --resource-group "$AZURE_RESOURCE_GROUP" --name "$app" --query scmIpSecurityRestrictions --output json)" || { cleanup_failed=1; continue; }
+            if jq -e --arg rule "$rule" 'any(.[]?; .name == $rule)' <<<"$rules" >/dev/null; then cleanup_failed=1; fi
+          done
+          if (( cleanup_failed != 0 )); then
+            echo 'SCM rule cleanup verification failed. Use the documented stale-rule recovery command before retrying deployment.' >&2
+            exit 1
+          fi
+          echo 'Temporary SCM allow rule removed and absence verified for all three apps.'

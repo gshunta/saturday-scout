@@ -32,90 +32,25 @@ export SATURDAY_SCOUT_TEST_ADMIN_CONNECTION="Host=127.0.0.1;Port=${SATURDAY_SCOU
 dotnet test -m:1 /nodeReuse:false
 ```
 
-Without `SATURDAY_SCOUT_TEST_ADMIN_CONNECTION`, the database integration test is reported as skipped.
+Without `SATURDAY_SCOUT_TEST_ADMIN_CONNECTION`, the database integration test is reported as skipped. For full test guidance, use a dedicated disposable PostgreSQL 17 instance; never point the test administrator connection at the Development application database.
 
 ## Azure production database
 
-**Status: documentation only — no production resources have been provisioned yet.** This records the decision and the exact steps to stand up the database within a combined backend hosting budget of about $50/month; see [`deployment.md`](deployment.md) for the App Service hosting that connects to it. PostgreSQL was kept rather than switched to a cheaper engine (e.g. Azure SQL Basic tier, ~$5/month) because `AdminScoutStore`, `AccountProvisioningService`, and `ApiSecurity` already depend on Postgres-specific behavior — `xmin` optimistic concurrency, `SELECT ... FOR UPDATE` row locks, `clock_timestamp()`, `pg_advisory_xact_lock`, and `PostgresException`/`PostgresErrorCodes` mapping — that a different engine would require rewriting. The cheapest viable managed Postgres tier fits the budget without touching any of that code.
+**Status: approved architecture; planning only. No Azure resources have been provisioned.** Saturday Scout retains PostgreSQL because application services use PostgreSQL-specific concurrency, locking, and error handling. The production design is documented in [the Phase 2 architecture plan](phase2-planning/azure-architecture.md) and [cost estimate](phase2-planning/azure-cost-estimate.md).
 
-### Tier and cost
+### Approved production configuration
 
-| Resource | Configuration | Approx. monthly cost |
-|---|---|---|
-| Azure Database for PostgreSQL Flexible Server | Burstable `Standard_B1ms` (1 vCPU / 2 GiB), single zone, no HA | ~$12 |
-| Storage | 32 GiB | ~$4 |
-| Backup | Locally redundant, 7-day retention (default; free up to 100% of provisioned storage) | $0 |
-| App Service Plan | Basic `B1`, Linux, hosting Player, API, and Admin as separate sites on one plan | ~$13 |
-| **Total** | | **~$29/month** |
+- Azure Database for PostgreSQL Flexible Server 17, Burstable `Standard_B1ms`, initially 32 GiB, with the approved backup policy and no HA in the beta estimate.
+- Private access through a PostgreSQL delegated subnet, separate from the App Service VNet integration subnet. PostgreSQL public access remains disabled. **Do not add public firewall rules or a temporary operator public-IP exception.** VNet integration provides the app's outbound route to the database; it does not make the App Service's inbound web endpoint private.
+- Preserve the PostgreSQL service FQDN in `SATURDAY_SCOUT_DB_CONNECTION` and use `Ssl Mode=VerifyFull`. Private DNS must resolve that FQDN to the intended private address; do not replace it with an IP.
+- Deliver the runtime connection string through a Key Vault reference. Runtime application database identity is separate from the migration identity; neither password belongs in source control or Bicep parameter files.
+- Apply migrations explicitly from the temporary Linux VM deployed into the VNet for the approved operation. Use a migration-only database identity, take and verify a backup first, apply migrations for both `SaturdayScoutDbContext` and `ScoutIdentityDbContext`, and record the resulting migration IDs. Do not run migrations on application startup.
+- Delete the temporary VM, NIC, NSG, Standard public IP, OS disk, and temporary identity/secret access after migration or import verification. The public IP provides explicit outbound connectivity only: the NSG denies every inbound connection, with no public SSH/RDP rule. The VM is not part of recurring infrastructure deployment.
 
-Do not enable zone-redundant high availability (`--zonal-resiliency Enabled`) or geo-redundant backup (`--geo-redundant-backup Enabled`): HA bills a minimum of 8 vCores regardless of the configured tier, and geo-redundant backup doubles backup storage cost. Neither is needed for a friends-league app's availability requirements. Provisioning through the Azure portal instead of the commands below defaults to the General Purpose tier, which costs roughly 8–10x as much for this workload — use the CLI or explicitly select Burstable in the portal.
+The 32 GiB storage, B1ms compute, network, DNS, VM run hours, backups, and shared App Service plan costs must be included in the saved Central US Azure Pricing Calculator estimate before provisioning. See the cost plan for estimates and their assumptions. Local Docker instructions above remain for Development only and do not describe the Azure network path.
 
-### Provision the server
+### Database identity bootstrap
 
-```bash
-export SATURDAY_SCOUT_AZ_RESOURCE_GROUP=saturday-scout-prod
-export SATURDAY_SCOUT_AZ_LOCATION=centralus
-export SATURDAY_SCOUT_DB_SERVER=saturday-scout-db
-export SATURDAY_SCOUT_DB_PASSWORD='choose-a-strong-password'   # set in your shell only; never commit it
+Azure resource deployment creates the server and database infrastructure; PostgreSQL application roles are initialized through a separately reviewed secure database operation. Create a least-privileged runtime identity for Player/API/Admin access and a distinct migration identity with only the DDL privileges required for the reviewed migrations. Do not grant database-owner or database-creation privileges to runtime identities. Deliver the runtime connection secret to the applications through Key Vault and provide migration credentials only to the temporary operations environment. Do not print either connection string in logs or deployment output.
 
-az group create --name "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --location "$SATURDAY_SCOUT_AZ_LOCATION"
-
-az postgres flexible-server create \
-  --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" \
-  --name "$SATURDAY_SCOUT_DB_SERVER" \
-  --location "$SATURDAY_SCOUT_AZ_LOCATION" \
-  --tier Burstable \
-  --sku-name Standard_B1ms \
-  --storage-size 32 \
-  --version 17 \
-  --backup-retention 7 \
-  --geo-redundant-backup Disabled \
-  --zonal-resiliency Disabled \
-  --public-access Disabled \
-  --admin-user saturday_scout_admin \
-  --admin-password "$SATURDAY_SCOUT_DB_PASSWORD"
-
-az postgres flexible-server db create \
-  --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" \
-  --server-name "$SATURDAY_SCOUT_DB_SERVER" \
-  --database-name saturday_scout
-```
-
-`--version 17` matches the local development container; keep them in sync when either changes. `--public-access Disabled` leaves the server unreachable until firewall rules are added explicitly below, rather than opening it broadly.
-
-App Service hosting for `SaturdayScout.Api` and `SaturdayScout.Admin` is documented separately in [`deployment.md`](deployment.md); the steps below assume that App Service exists.
-
-### Allow the right traffic through the Postgres firewall
-
-The server has no reachable inbound address until rules are added. Get the App Service's outbound IPs (see `deployment.md`) and add one firewall rule per IP, plus a temporary one for the machine applying migrations:
-
-```bash
-az webapp show --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --name saturday-scout-api \
-  --query outboundIpAddresses --output tsv
-# Add one firewall rule per IP returned above:
-az postgres flexible-server firewall-rule create \
-  --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --server-name "$SATURDAY_SCOUT_DB_SERVER" \
-  --name allow-api-outbound-1 --start-ip-address <ip> --end-ip-address <ip>
-
-# Temporarily, to run migrations from an operator machine:
-az postgres flexible-server firewall-rule create \
-  --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --server-name "$SATURDAY_SCOUT_DB_SERVER" \
-  --name allow-operator-temp --start-ip-address <your-public-ip> --end-ip-address <your-public-ip>
-```
-
-A Basic-tier App Service plan's outbound IPs are shared infrastructure and can change if the plan's tier changes; re-check `outboundIpAddresses` after any such change. Remove `allow-operator-temp` once migrations are applied — don't leave an operator workstation's IP open indefinitely. A VNet-integrated plan with a Postgres private endpoint removes this maintenance entirely but adds Private Link cost (~$7/month plus data processing); revisit it if the budget grows.
-
-### Apply migrations to the production database
-
-Follow the same backup-first discipline used for the Identity migration (see `identity-migration-review.md`): take a `pg_dump -Fc` backup, verify it with `pg_restore -l`, and restore it to a disposable database to confirm before trusting the production run. With the operator firewall rule above in place:
-
-```bash
-export SATURDAY_SCOUT_DB_CONNECTION="Host=${SATURDAY_SCOUT_DB_SERVER}.postgres.database.azure.com;Port=5432;Database=saturday_scout;Username=saturday_scout_admin;Password=${SATURDAY_SCOUT_DB_PASSWORD};Ssl Mode=VerifyFull"
-
-dotnet build -m:1 /nodeReuse:false
-dotnet ef database update --no-build --project src/SaturdayScout.Infrastructure --startup-project src/SaturdayScout.Api
-dotnet ef database update --no-build --context ScoutIdentityDbContext \
-  --project src/SaturdayScout.Infrastructure --startup-project src/SaturdayScout.Api
-```
-
-This connection string must use `Ssl Mode=VerifyFull`, which is enforced by application startup outside Development and Testing. It encrypts the connection and verifies server identity; `Require` encrypts but does not validate the server certificate/hostname. For App Service, store the complete connection string as a Key Vault secret and use a Key Vault reference as the `SATURDAY_SCOUT_DB_CONNECTION` app setting. Never run migrations automatically at application startup, and never widen the Postgres firewall beyond the App Service outbound IPs and a temporary operator rule to do this.
+No production database create, firewall, migration, or import command is provided here: Stage 2A authorizes Bicep authoring/local validation only, not resource provisioning or data operations.
