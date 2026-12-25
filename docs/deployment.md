@@ -1,6 +1,8 @@
 # Azure App Service deployment
 
-**Status: documentation only — no production resources have been provisioned yet.** The intended deployment has three independent Linux App Services—`SaturdayScout.Player`, `SaturdayScout.Api`, and `SaturdayScout.Admin`—on one Basic `B1` Linux App Service Plan. Provision PostgreSQL first (`database.md`); database firewall configuration requires the plan's outbound addresses.
+**Status: documentation only — no production resources have been provisioned yet.** The approved deployment has three independent Linux App Services—`SaturdayScout.Player`, `SaturdayScout.Api`, and `SaturdayScout.Admin`—on one Basic `B1` Linux App Service Plan. PostgreSQL Flexible Server uses delegated-subnet private networking with public access disabled; do not configure public firewall rules. See [the approved database network](database.md#approved-production-configuration) and the Phase 2 planning runbook.
+
+**Current GBT naming and manual provisioning:** use resource group `rg-gbt-saturdayscout-beta` and the inventory in [Azure resource naming](phase2-planning/azure-resource-naming.md). The older literal resource names and Portal/CLI creation examples later in this file are historical and must not be used; follow the [manual provisioning runbook](phase2-planning/manual-azure-provisioning-runbook.md), which uses deterministic names from the Bicep templates. The existing $50 budget is `budget-gbt-saturday-scout-monthly`; review `what-if` before any template deployment to avoid a duplicate or unintended budget changes. The reviewed estimate is approximately $31.97 recurring / $35.04 including temporary operations infrastructure.
 
 ## Health and readiness endpoints
 
@@ -22,7 +24,7 @@ TrustedReverseProxy__KnownNetworks__0=<explicit-proxy-cidr>
 
 Set these settings consistently on each hosted app that receives traffic through that proxy. `ForwardLimit` is bounded to 1–5 and defaults to one hop. Enabling forwarding without at least one valid proxy or network fails application startup. Invalid IP/CIDR values also fail startup. Do not use wildcard trust or enable forwarding before confirming the actual platform path. Direct HTTPS hosting should leave `TrustedReverseProxy__Enabled` unset or set it to `false`.
 
-Before enabling this in Azure App Service, discover and validate the **inbound** proxy peer address/network and forwarded-header chain from a staging deployment. Confirm how many trusted hops append `X-Forwarded-For` and `X-Forwarded-Proto`, and test the chosen limit with requests through that path. App Service outbound IPs used for PostgreSQL firewall rules do not establish the inbound proxy trust list.
+Before enabling this in Azure App Service, discover and validate the **inbound** proxy peer address/network and forwarded-header chain from a staging deployment. Confirm how many trusted hops append `X-Forwarded-For` and `X-Forwarded-Proto`, and test the chosen limit with requests through that path. App Service outbound IPs are unrelated to the inbound proxy trust list.
 
 ## Player sign-in rate limiting
 
@@ -46,6 +48,8 @@ Admin separately limits login, MFA, recovery, and enrollment to 5 requests per m
 **Not throttled:** `/health/live`, `/health/ready`, `/auth/antiforgery`, `/auth/session`, `/auth/logout` (authenticated and antiforgery-protected; throttling it could stop a player on a shared address from signing out), `/bff/*`, pages, and static or React assets.
 
 **Scaling limitation.** Counters are in memory and per process. Player tracks at most 1,024 active client-address mappings; mappings unused for the configured sliding window plus one minute are reclaimed. If all mappings are active, additional addresses are distributed over 256 bounded overflow buckets, rather than one global bucket that an attacker could exhaust for every new client. Clients that collide in an overflow bucket share its limit, so sustained address churn can still cause temporary collisions. Admin uses a fixed pool of bounded limiter keys as described above. With more than one App Service instance, or after a restart, each instance keeps its own counters, so the effective limit is `PermitLimit × instance count` and counters reset on restart. That is acceptable for a single-instance beta. Scaling out would need a shared store, which is out of scope here. Rejections are recorded in the built-in `aspnetcore.rate_limiting.requests` metric; the application writes no rate-limit log entries, so no client addresses or credentials are logged.
+
+> **Historical commands below are not valid for the approved GBT deployment and must not be run.** They contain old literal resource names and omit required private-network and security configuration. Use the [manual provisioning runbook](phase2-planning/manual-azure-provisioning-runbook.md) for hands-on creation and the modular Bicep templates under [`infra/`](../infra/) as desired state. Before any Bicep deployment, review `what-if` to adopt exact manually provisioned names without unexpected changes. No Azure resources have been provisioned by this work.
 
 Reuse the same resource group and location as the database:
 
@@ -79,20 +83,9 @@ Run `az webapp list-runtimes --os linux` first and confirm a `DOTNETCORE:10.0` e
 
 For each app, configure **HTTPS Only**, minimum inbound TLS 1.2 or higher for both the app and SCM/Kudu site, disable FTP/FTPS when unused, disable remote debugging, and disable SCM basic authentication when the approved CI pipeline uses federated deployment. These are App Service platform controls; `UseHttpsRedirection` and HSTS in application code do not replace them. See [App Service security guidance](https://learn.microsoft.com/en-us/azure/app-service/app-service-security-readme) and [minimum TLS settings](https://learn.microsoft.com/en-us/azure/app-service/tls-minimum-version).
 
-## Hand off the outbound IPs to the database firewall
+## Private PostgreSQL connectivity
 
-The Postgres server rejects all traffic until explicit firewall rules admit these apps. Capture the IPs here and add the rules in `database.md`:
-
-```bash
-az webapp show --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --name saturday-scout-api \
-  --query outboundIpAddresses --output tsv
-az webapp show --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --name saturday-scout-admin \
-  --query outboundIpAddresses --output tsv
-az webapp show --resource-group "$SATURDAY_SCOUT_AZ_RESOURCE_GROUP" --name saturday-scout-player \
-  --query outboundIpAddresses --output tsv
-```
-
-Follow [`database.md`](database.md#allow-the-right-traffic-through-the-postgres-firewall) to add one `az postgres flexible-server firewall-rule create` per IP returned above. Outbound IPs on a Basic-tier plan are shared infrastructure and can change if the plan's tier changes — re-run this and update the firewall rules after any such change.
+The approved beta network uses PostgreSQL Flexible Server delegated-subnet private access, a separate App Service VNet integration subnet, and private DNS. PostgreSQL public access remains disabled. **Do not use App Service outbound IPs to create PostgreSQL firewall rules, and do not add a temporary operator public-IP firewall exception.** App Service VNet integration provides the outbound route to PostgreSQL; it does not make the app's inbound website endpoint private. Keep the PostgreSQL service FQDN in the connection string so `Ssl Mode=VerifyFull` validates the database hostname. See [`database.md`](database.md#approved-production-configuration) and the Phase 2 architecture plan.
 
 ## Configure Production settings
 
